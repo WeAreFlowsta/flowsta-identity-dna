@@ -16,6 +16,8 @@ devices_integrity = { path = "../zomes/devices/integrity", features = ["integrit
 devices_coordinator = { path = "../zomes/devices/coordinator" }
 names_integrity = { path = "../zomes/names/integrity", features = ["integrity"] }
 names_coordinator = { path = "../zomes/names/coordinator" }
+flowsta-agent-linking-integrity = { path = "../../../flowsta-agent-linking/integrity" }
+flowsta-agent-linking-coordinator = { path = "../../../flowsta-agent-linking/coordinator" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

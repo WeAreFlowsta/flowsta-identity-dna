@@ -3,7 +3,8 @@
 # Build script for Flowsta Identity DNA v1.6
 #
 # v1.6 (Holochain 0.7.1): the `devices` zome exactly as v1.6 has it,
-# agent_linking from the flowsta-agent-linking crate (branch holochain-0.7),
+# agent_linking from the flowsta-agent-linking crate (branch holochain-0.7,
+# at the commit named below),
 # and the new `names` zome: usernames as statements signed by a names key
 # that the root key in this network's properties named. The unused `users`
 # and `sites` zomes of v1.5 are not in it.
@@ -33,6 +34,14 @@ if [ ! -d "$AGENT_LINKING_DIR" ]; then
 fi
 
 mkdir -p workdir
+
+# The agent_linking zomes are part of this network's rules: the checkout
+# they are built from must be exactly this commit, with nothing changed.
+AGENT_LINKING_REV="c2f3b1343d43744d88e98427989e2f95c880051c"
+if [ "$(git -C "$AGENT_LINKING_DIR" rev-parse HEAD)" != "$AGENT_LINKING_REV" ] || [ -n "$(git -C "$AGENT_LINKING_DIR" status --porcelain -- integrity coordinator Cargo.toml Cargo.lock)" ]; then
+    echo "Error: $AGENT_LINKING_DIR is not a clean checkout of flowsta-agent-linking at $AGENT_LINKING_REV"
+    exit 1
+fi
 
 echo "Building agent_linking zomes from flowsta-agent-linking..."
 RUSTFLAGS='--cfg getrandom_backend="custom"' CARGO_TARGET_DIR="$AGENT_LINKING_DIR/target" \
