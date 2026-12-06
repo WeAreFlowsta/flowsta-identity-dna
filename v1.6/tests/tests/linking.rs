@@ -43,7 +43,13 @@ impl Outside {
         AgentPubKey::from_raw_32(self.signing.verifying_key().to_bytes().to_vec())
     }
     fn link_with(&self, agent: &AgentPubKey) -> ExternalLinkInput {
-        ExternalLinkInput { external_agent: self.agent(), external_signature: Signature(self.signing.sign(&pair_bytes(agent, &self.agent())).to_bytes()) }
+        ExternalLinkInput { external_agent: self.agent(), external_signature: Signature(self.signing.sign(&pair_bytes(agent, &self.agent())).to_bytes()), signed_at: None }
+    }
+    /// A link both sides sign together with a time.
+    fn link_with_at(&self, agent: &AgentPubKey, at: i64) -> ExternalLinkInput {
+        let mut payload = pair_bytes(agent, &self.agent());
+        payload.extend_from_slice(&at.to_be_bytes());
+        ExternalLinkInput { external_agent: self.agent(), external_signature: Signature(self.signing.sign(&payload).to_bytes()), signed_at: Some(at) }
     }
 }
 
@@ -89,4 +95,53 @@ async fn a_link_is_its_two_agents_to_make_and_to_end() {
     let _: ActionHash = conductor.call(&az, "revoke_link", link.clone()).await;
     let linked: Vec<AgentPubKey> = conductor.call(&az, "get_linked_agents", vault.agent()).await;
     assert!(linked.is_empty(), "a revoked link is still read");
+}
+
+/// A link signed with a time stays revoked: its old signatures give the
+/// same entry again. Linking again takes a new time and a new signature
+/// from both. A link signed over the key pair alone (the older form) can
+/// be written again by either agent, which is why the time exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_link_signed_with_a_time_cannot_be_written_again() {
+    let hostile = dna_with(&[("hostile", "linking_hostile_test.wasm")]).await;
+    let mut conductor = SweetConductor::standard().await;
+    let app = conductor.setup_app("app", [&hostile]).await.unwrap().into_cells().remove(0);
+    let (zome, raw) = (app.zome("agent_linking"), app.zome("hostile"));
+    let app_key = app.agent_pubkey().clone();
+    let (vault, older) = (Outside::new(), Outside::new());
+    async fn linked(conductor: &SweetConductor, zome: &SweetZome, of: &Outside) -> usize {
+        let found: Vec<AgentPubKey> = conductor.call(zome, "get_linked_agents", of.agent()).await;
+        found.len()
+    }
+
+    let first: ActionHash = conductor.call(&zome, "create_external_link", vault.link_with_at(&app_key, 1_800_000_000_000)).await;
+    assert_eq!(linked(&conductor, &zome, &vault).await, 1);
+    let record: Record = conductor.call(&raw, "get_record", first.clone()).await;
+    let entry: IsSamePersonEntry = record.entry().to_app_option().unwrap().unwrap();
+    assert_eq!((entry.signed_at, entry.created_at), (Some(1_800_000_000_000), 1_800_000_000_000));
+    let _: ActionHash = conductor.call(&zome, "revoke_link", first).await;
+    assert_eq!(linked(&conductor, &zome, &vault).await, 0);
+
+    // The app writes it again from the signatures it still holds: the same
+    // entry, and it stays revoked. With another date in it, it is refused.
+    let _: ActionHash = conductor.call(&raw, "write_attestation", entry.clone()).await;
+    assert_eq!(linked(&conductor, &zome, &vault).await, 0, "a revoked link came back from its old signatures");
+    for changed in [IsSamePersonEntry { created_at: 1_800_000_000_001, ..entry.clone() }, IsSamePersonEntry { signed_at: Some(1_800_000_000_001), created_at: 1_800_000_000_001, ..entry.clone() }, IsSamePersonEntry { signed_at: None, ..entry.clone() }] {
+        let r: Result<ActionHash, _> = conductor.call_fallible(&raw, "write_attestation", changed).await;
+        assert!(r.is_err(), "an attestation that says something its agents did not sign was written");
+    }
+    // Both sign again with a new time: linked again.
+    let _: ActionHash = conductor.call(&zome, "create_external_link", vault.link_with_at(&app_key, 1_800_000_500_000)).await;
+    assert_eq!(linked(&conductor, &zome, &vault).await, 1);
+
+    // The older form, for the record of what it does not give (another
+    // agent: one agent links to one identity).
+    let other = conductor.setup_app("other", [&hostile]).await.unwrap().into_cells().remove(0);
+    let (zome, raw) = (other.zome("agent_linking"), other.zome("hostile"));
+    let old: ActionHash = conductor.call(&zome, "create_external_link", older.link_with(other.agent_pubkey())).await;
+    let old_entry: IsSamePersonEntry = { let r: Record = conductor.call(&raw, "get_record", old.clone()).await; r.entry().to_app_option().unwrap().unwrap() };
+    let _: ActionHash = conductor.call(&zome, "revoke_link", old).await;
+    assert_eq!(linked(&conductor, &zome, &older).await, 0);
+    let _: ActionHash = conductor.call(&raw, "write_attestation", IsSamePersonEntry { created_at: old_entry.created_at + 1, ..old_entry }).await;
+    assert_eq!(linked(&conductor, &zome, &older).await, 1, "the older form is known to come back; if this fails the README is out of date");
 }

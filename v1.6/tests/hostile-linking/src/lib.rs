@@ -42,3 +42,12 @@ pub fn remove_lookup_links(agent: AgentPubKey) -> ExternResult<u32> {
 pub fn get_record(hash: ActionHash) -> ExternResult<Record> {
     get(hash, GetOptions::default())?.ok_or(wasm_error!("not found"))
 }
+
+/// Write an attestation as given, with its two lookup links.
+#[hdk_extern]
+pub fn write_attestation(entry: IsSamePersonEntry) -> ExternResult<ActionHash> {
+    let hash = create_entry(&EntryZomes::Integrity(EntryTypes::IsSamePerson(entry.clone())))?;
+    create_link(entry.agent_a, hash.clone(), LinkTypes::AgentToIsSamePerson, ())?;
+    create_link(entry.agent_b, hash.clone(), LinkTypes::AgentToIsSamePerson, ())?;
+    Ok(hash)
+}

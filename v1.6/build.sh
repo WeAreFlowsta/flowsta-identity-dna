@@ -37,7 +37,7 @@ mkdir -p workdir
 
 # The agent_linking zomes are part of this network's rules: the checkout
 # they are built from must be exactly this commit, with nothing changed.
-AGENT_LINKING_REV="c2f3b1343d43744d88e98427989e2f95c880051c"
+AGENT_LINKING_REV="e7ae8ac19a681cbf2c71d915e0c38d7ffc79b8bb"
 if [ "$(git -C "$AGENT_LINKING_DIR" rev-parse HEAD)" != "$AGENT_LINKING_REV" ] || [ -n "$(git -C "$AGENT_LINKING_DIR" status --porcelain -- integrity coordinator Cargo.toml Cargo.lock)" ]; then
     echo "Error: $AGENT_LINKING_DIR is not a clean checkout of flowsta-agent-linking at $AGENT_LINKING_REV"
     exit 1
