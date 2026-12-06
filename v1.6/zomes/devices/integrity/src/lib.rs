@@ -28,6 +28,16 @@
 //! The removal statement is new: it names the device by hash, since the
 //! record must not carry the key.
 //!
+//! v1.6 keeps v1.5's statements and adds what makes the rules hold against
+//! a writer with a coordinator, or a conductor, of their own:
+//!   - A record is checked wherever it is stored: as an entry, and as the
+//!     record itself, so "a valid record" always means these rules ran.
+//!   - A record fetched by a rule is read as the kind it was written as,
+//!     never as another kind that happens to decode.
+//!   - No record is updated or deleted, and no link is removed.
+//!   - A removal is indexed under the identity and the device together, so
+//!     a removal one identity signs says nothing about another's device.
+//!
 //! Validation decides what it can decide deterministically: signatures,
 //! the delay rule through the `previous` chain, cancellation before effect,
 //! a certificate's own signature. What needs a lookup (is E in force at
@@ -47,6 +57,7 @@ pub const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentKey {
     /// The identity (its network key; the DID's key).
     pub identity: AgentPubKey,
@@ -66,6 +77,7 @@ pub struct EnrollmentKey {
 
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentCancelled {
     pub identity: AgentPubKey,
     /// The EnrollmentKey record this cancels.
@@ -81,6 +93,7 @@ pub struct EnrollmentCancelled {
 /// signatures: presented, never written on its own; attached to a removal
 /// a device signs.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceCertificate {
     pub identity: AgentPubKey,
     /// The device key's 32 bytes.
@@ -107,6 +120,7 @@ pub enum RemovalSigner {
 
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceRemoved {
     pub identity: AgentPubKey,
     /// SHA-256 of the removed device key's 32 bytes.
@@ -137,8 +151,9 @@ pub enum LinkTypes {
     IdentityToCancellations,
     /// identity key -> DeviceRemoved record
     IdentityToRemovals,
-    /// device_hash (as an ExternalHash) -> DeviceRemoved record: a verifier
-    /// hashes the key it was shown and looks it up
+    /// SHA-256 of the identity's 32 bytes then the device_hash (as an
+    /// ExternalHash) -> DeviceRemoved record: a verifier that was shown an
+    /// identity's device looks up that identity's removal of it
     RemovedDeviceIndex,
 }
 
@@ -181,17 +196,39 @@ pub fn removal_statement(identity: &AgentPubKey, device_hash: &[u8], at: i64) ->
     format!("{REMOVED_PREFIX}{}:{}:{}", key32(identity.get_raw_32()), hex(device_hash), at)
 }
 
-/// The link base a removal is indexed under.
-pub fn removed_device_base(device_hash: &[u8]) -> ExternalHash {
+/// The link base a removal is indexed under: the identity and the device
+/// together. `None` unless the device hash is 32 bytes.
+pub fn removed_device_base(identity: &AgentPubKey, device_hash: &[u8]) -> Option<ExternalHash> {
+    if device_hash.len() != 32 {
+        return None;
+    }
+    let mut both = identity.get_raw_32().to_vec();
+    both.extend_from_slice(device_hash);
     let mut bytes = Vec::with_capacity(36);
     bytes.extend_from_slice(&[0x84, 0x24, 0x24]);
-    bytes.extend_from_slice(&device_hash[..32]);
+    bytes.extend_from_slice(&Sha256::digest(&both));
     bytes.push(0x00);
-    ExternalHash::from_raw_36(bytes)
+    Some(ExternalHash::from_raw_36(bytes))
+}
+
+/// A record's entry as the kind it was written as: `None` when the record
+/// did not create an entry of exactly this kind in this zome, whatever its
+/// bytes would decode to.
+pub fn typed<T>(record: &Record, kind: UnitEntryTypes) -> ExternResult<Option<T>>
+where
+    T: TryFrom<SerializedBytes, Error = SerializedBytesError>,
+{
+    let ActionData::Create(create) = &record.action().data else { return Ok(None) };
+    let EntryType::App(def) = &create.entry_type else { return Ok(None) };
+    let scoped = ScopedEntryDefIndex::try_from(kind)?;
+    if def.zome_index != scoped.zome_index || def.entry_index != scoped.zome_type {
+        return Ok(None);
+    }
+    Ok(record.entry().to_app_option::<T>().ok().flatten())
 }
 
 /// A raw Ed25519 check against a 32-byte verify key (any DHT location).
-fn verifies(verify_key_32: &[u8], signature: &[u8], statement: &str) -> ExternResult<bool> {
+pub fn verifies(verify_key_32: &[u8], signature: &[u8], statement: &str) -> ExternResult<bool> {
     if verify_key_32.len() != 32 || signature.len() != 64 {
         return Ok(false);
     }
@@ -205,71 +242,71 @@ fn verifies(verify_key_32: &[u8], signature: &[u8], statement: &str) -> ExternRe
 #[cfg_attr(not(feature = "integrity"), hdk_extern)]
 pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
     match op.flattened::<EntryTypes, LinkTypes>()? {
-        FlatOp::CreateEntry(op_entry) => match op_entry {
-            OpEntry::CreateEntry { app_entry, .. } => match app_entry {
-                EntryTypes::EnrollmentKey(e) => validate_enrollment_key(&e),
-                EntryTypes::EnrollmentCancelled(e) => validate_enrollment_cancelled(&e),
-                EntryTypes::DeviceRemoved(e) => validate_device_removed(&e),
-            },
-            // None of these records is ever updated; a change is a new record.
-            OpEntry::UpdateEntry { .. } => Ok(ValidateCallbackResult::Invalid(
-                "device records cannot be updated".to_string(),
-            )),
+        // The same rules where the entry is stored and where the record is.
+        FlatOp::CreateEntry(OpEntry::CreateEntry { app_entry, .. }) => validate_entry(&app_entry),
+        FlatOp::CreateRecord(OpRecord::CreateEntry { app_entry, .. }) => validate_entry(&app_entry),
+        FlatOp::Link(OpLink::CreateLink { link_type, action }) => validate_link(link_type, &action.data.base_address, &action.data.target_address),
+        FlatOp::CreateRecord(OpRecord::CreateLink { link_type, action }) => validate_link(link_type, &action.data.base_address, &action.data.target_address),
+
+        // None of these records is ever updated; a change is a new record.
+        FlatOp::CreateEntry(OpEntry::UpdateEntry { .. })
+        | FlatOp::Update(OpUpdate::Entry { .. })
+        | FlatOp::Update(OpUpdate::PrivateEntry { .. })
+        | FlatOp::CreateRecord(OpRecord::UpdateEntry { .. })
+        | FlatOp::CreateRecord(OpRecord::UpdatePrivateEntry { .. }) => invalid("device records cannot be updated"),
+        // These records are public.
+        FlatOp::CreateRecord(OpRecord::CreatePrivateEntry { .. }) => invalid("device records are public"),
+
+        // A removal is a permanent tombstone; an enrollment record is
+        // history. A delete of something that is not this zome's (a
+        // capability grant) is not ours to refuse.
+        FlatOp::Delete(OpDelete { action }) => validate_delete(&action.data.deletes_address),
+        FlatOp::CreateRecord(OpRecord::DeleteEntry { action }) => validate_delete(&action.data.deletes_address),
+        FlatOp::Link(OpLink::DeleteLink { .. }) => invalid("device record links cannot be removed"),
+        FlatOp::CreateRecord(OpRecord::DeleteLink { action }) => match &must_get_action(action.data.link_add_address.clone())?.action().data {
+            ActionData::CreateLink(link) if link.zome_index == zome_info()?.id => invalid("device record links cannot be removed"),
             _ => Ok(ValidateCallbackResult::Valid),
         },
-        // A removal is a permanent tombstone; an enrollment record is history.
-        FlatOp::Delete(OpDelete { .. }) => Ok(ValidateCallbackResult::Invalid(
-            "device records cannot be deleted".to_string(),
-        )),
-        FlatOp::Link(OpLink::CreateLink { link_type, action }) => match link_type {
-            LinkTypes::RemovedDeviceIndex => {
-                // The index must start from the hash the record names.
-                let target = match ActionHash::try_from(action.data.target_address.clone()) {
-                    Ok(h) => h,
-                    Err(_) => return Ok(ValidateCallbackResult::Invalid("RemovedDeviceIndex must point at a record".to_string())),
-                };
-                let record = must_get_valid_record(target)?;
-                let removed: DeviceRemoved = match record.entry().to_app_option::<DeviceRemoved>() {
-                    Ok(Some(r)) => r,
-                    _ => return Ok(ValidateCallbackResult::Invalid("RemovedDeviceIndex must point at a DeviceRemoved record".to_string())),
-                };
-                if action.data.base_address != AnyLinkableHash::from(removed_device_base(&removed.device_hash)) {
-                    return Ok(ValidateCallbackResult::Invalid("RemovedDeviceIndex must start from the removed device's hash".to_string()));
-                }
-                Ok(ValidateCallbackResult::Valid)
-            }
-            LinkTypes::IdentityToEnrollmentKeys | LinkTypes::IdentityToCancellations | LinkTypes::IdentityToRemovals => {
-                // The link must start from the identity the record names.
-                let target = match ActionHash::try_from(action.data.target_address.clone()) {
-                    Ok(h) => h,
-                    Err(_) => return Ok(ValidateCallbackResult::Invalid("identity links must point at a record".to_string())),
-                };
-                let record = must_get_valid_record(target)?;
-                match record_identity(&record) {
-                    Some(i) => {
-                        if action.data.base_address == AnyLinkableHash::from(i) {
-                            Ok(ValidateCallbackResult::Valid)
-                        } else {
-                            Ok(ValidateCallbackResult::Invalid("an identity link must start from the identity the record names".to_string()))
-                        }
-                    }
-                    None => Ok(ValidateCallbackResult::Invalid("an identity link must point at a device record".to_string())),
-                }
-            }
-        },
-        FlatOp::Link(OpLink::DeleteLink { .. }) => Ok(ValidateCallbackResult::Invalid(
-            "device record links cannot be removed".to_string(),
-        )),
         _ => Ok(ValidateCallbackResult::Valid),
     }
 }
 
-/// The identity named by any of the three records.
-fn record_identity(record: &Record) -> Option<AgentPubKey> {
-    if let Ok(Some(e)) = record.entry().to_app_option::<EnrollmentKey>() { return Some(e.identity); }
-    if let Ok(Some(e)) = record.entry().to_app_option::<EnrollmentCancelled>() { return Some(e.identity); }
-    if let Ok(Some(e)) = record.entry().to_app_option::<DeviceRemoved>() { return Some(e.identity); }
-    None
+fn validate_entry(entry: &EntryTypes) -> ExternResult<ValidateCallbackResult> {
+    match entry {
+        EntryTypes::EnrollmentKey(e) => validate_enrollment_key(e),
+        EntryTypes::EnrollmentCancelled(e) => validate_enrollment_cancelled(e),
+        EntryTypes::DeviceRemoved(e) => validate_device_removed(e),
+    }
+}
+
+fn validate_delete(deleted: &ActionHash) -> ExternResult<ValidateCallbackResult> {
+    match &must_get_action(deleted.clone())?.action().data {
+        ActionData::Create(CreateData { entry_type: EntryType::App(def), .. }) | ActionData::Update(UpdateData { entry_type: EntryType::App(def), .. }) if def.zome_index == zome_info()?.id => {
+            invalid("device records cannot be deleted")
+        }
+        _ => Ok(ValidateCallbackResult::Valid),
+    }
+}
+
+/// A link points at the kind of record it is for and starts from what
+/// that record names.
+fn validate_link(link_type: LinkTypes, base: &AnyLinkableHash, target: &AnyLinkableHash) -> ExternResult<ValidateCallbackResult> {
+    let target = match ActionHash::try_from(target.clone()) {
+        Ok(h) => h,
+        Err(_) => return invalid("a device record link must point at a record"),
+    };
+    let record = must_get_valid_record(target)?;
+    let expected: Option<Option<AnyLinkableHash>> = match link_type {
+        LinkTypes::IdentityToEnrollmentKeys => typed::<EnrollmentKey>(&record, UnitEntryTypes::EnrollmentKey)?.map(|e| Some(e.identity.into())),
+        LinkTypes::IdentityToCancellations => typed::<EnrollmentCancelled>(&record, UnitEntryTypes::EnrollmentCancelled)?.map(|e| Some(e.identity.into())),
+        LinkTypes::IdentityToRemovals => typed::<DeviceRemoved>(&record, UnitEntryTypes::DeviceRemoved)?.map(|e| Some(e.identity.into())),
+        LinkTypes::RemovedDeviceIndex => typed::<DeviceRemoved>(&record, UnitEntryTypes::DeviceRemoved)?.map(|e| removed_device_base(&e.identity, &e.device_hash).map(Into::into)),
+    };
+    match expected {
+        None => invalid("a device record link must point at the kind of record it is for"),
+        Some(Some(expected_base)) if &expected_base == base => Ok(ValidateCallbackResult::Valid),
+        Some(_) => invalid("a device record link must start from what its record names"),
+    }
 }
 
 fn invalid(reason: &str) -> ExternResult<ValidateCallbackResult> {
@@ -293,13 +330,13 @@ fn validate_enrollment_key(e: &EnrollmentKey) -> ExternResult<ValidateCallbackRe
         }
         Some(prev_hash) => {
             let prev = must_get_valid_record(prev_hash.clone())?;
-            let prev: EnrollmentKey = match prev.entry().to_app_option::<EnrollmentKey>() {
-                Ok(Some(p)) => p,
-                _ => return invalid("previous must name an EnrollmentKey record"),
+            let prev: EnrollmentKey = match typed(&prev, UnitEntryTypes::EnrollmentKey)? {
+                Some(p) => p,
+                None => return invalid("previous must name an EnrollmentKey record"),
             };
             if prev.identity != e.identity { return invalid("previous must belong to the same identity"); }
             if e.created_at <= prev.created_at { return invalid("a later enrollment key must be created after the previous one"); }
-            if e.effective_at != e.created_at + SEVEN_DAYS_MS { return invalid("a later enrollment key takes effect seven days after it is created"); }
+            if Some(e.effective_at) != e.created_at.checked_add(SEVEN_DAYS_MS) { return invalid("a later enrollment key takes effect seven days after it is created"); }
         }
     }
     Ok(ValidateCallbackResult::Valid)
@@ -308,10 +345,11 @@ fn validate_enrollment_key(e: &EnrollmentKey) -> ExternResult<ValidateCallbackRe
 /// Valid when: signed by I; `at` is before the named record's `effective_at`;
 /// the record belongs to the same identity and the same key.
 fn validate_enrollment_cancelled(e: &EnrollmentCancelled) -> ExternResult<ValidateCallbackResult> {
+    if e.at <= 0 { return invalid("at must be a positive timestamp"); }
     let record = must_get_valid_record(e.enrollment_record.clone())?;
-    let target: EnrollmentKey = match record.entry().to_app_option::<EnrollmentKey>() {
-        Ok(Some(t)) => t,
-        _ => return invalid("enrollment_record must name an EnrollmentKey record"),
+    let target: EnrollmentKey = match typed(&record, UnitEntryTypes::EnrollmentKey)? {
+        Some(t) => t,
+        None => return invalid("enrollment_record must name an EnrollmentKey record"),
     };
     if target.identity != e.identity || target.enrollment_key != e.enrollment_key {
         return invalid("a cancellation must name the record's identity and key");
@@ -341,9 +379,9 @@ fn validate_device_removed(e: &DeviceRemoved) -> ExternResult<ValidateCallbackRe
         }
         RemovalSigner::Enrollment { enrollment_record } => {
             let record = must_get_valid_record(enrollment_record.clone())?;
-            let key: EnrollmentKey = match record.entry().to_app_option::<EnrollmentKey>() {
-                Ok(Some(k)) => k,
-                _ => return invalid("enrollment_record must name an EnrollmentKey record"),
+            let key: EnrollmentKey = match typed(&record, UnitEntryTypes::EnrollmentKey)? {
+                Some(k) => k,
+                None => return invalid("enrollment_record must name an EnrollmentKey record"),
             };
             if key.identity != e.identity { return invalid("the enrollment key must belong to the identity"); }
             if e.at < key.effective_at { return invalid("the enrollment key was not yet in force at the removal"); }

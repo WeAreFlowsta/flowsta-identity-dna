@@ -11,6 +11,10 @@
 //! written before (an identity's devices and any node may each carry the
 //! same records), and `carry_removal` writes a removal by the hash of the
 //! device's key, which is all a removal ever holds.
+//!
+//! A reader here trusts nothing it fetched: each record is read as the
+//! kind it was written as and its signature is checked again. A removal
+//! is looked up for an identity and a device together.
 use devices_integrity::*;
 use hdk::prelude::*;
 
@@ -71,15 +75,27 @@ fn record_hash_from(link: Link) -> Option<ActionHash> {
 fn records_linked_from(identity: &AgentPubKey, link_type: LinkTypes) -> ExternResult<Vec<Record>> {
     let base = AgentPubKey::from_raw_32(identity.get_raw_32().to_vec());
     let links = get_links(LinkQuery::try_new(base, link_type)?, GetStrategy::default())?;
+    let mut seen: Vec<ActionHash> = Vec::new();
     let mut out = Vec::new();
     for link in links {
         if let Some(hash) = record_hash_from(link) {
+            if seen.contains(&hash) {
+                continue;
+            }
+            seen.push(hash.clone());
             if let Some(record) = get(hash, GetOptions::default())? {
                 out.push(record);
             }
         }
     }
     Ok(out)
+}
+
+/// An enrollment key record that is the identity's, signed by it.
+fn enrollment_key_of(record: &Record, identity: &AgentPubKey) -> ExternResult<Option<EnrollmentKey>> {
+    let Some(key) = typed::<EnrollmentKey>(record, UnitEntryTypes::EnrollmentKey)? else { return Ok(None) };
+    let signed = key.identity == *identity && verifies(key.identity.get_raw_32(), &key.identity_signature, &enrollment_statement(&key.identity, &key.enrollment_key, key.created_at))?;
+    Ok(signed.then_some(key))
 }
 
 /// Where an identity's links start: its key re-derived for this DNA's
@@ -100,7 +116,7 @@ where
 pub fn register_enrollment_key(input: RegisterEnrollmentKeyInput) -> ExternResult<ActionHash> {
     let effective_at = match input.previous {
         None => input.created_at,
-        Some(_) => input.created_at + SEVEN_DAYS_MS,
+        Some(_) => input.created_at.checked_add(SEVEN_DAYS_MS).ok_or(wasm_error!("created_at is not a time"))?,
     };
     let entry = EnrollmentKey {
         identity: identity_base(&input.identity),
@@ -178,41 +194,76 @@ fn write_removal(entry: DeviceRemoved) -> ExternResult<ActionHash> {
     }
     let hash = create_entry(&EntryZomes::IntegrityDevices(EntryTypes::DeviceRemoved(entry.clone())))?;
     create_link(entry.identity.clone(), hash.clone(), LinkTypes::IdentityToRemovals, ())?;
-    create_link(removed_device_base(&entry.device_hash), hash.clone(), LinkTypes::RemovedDeviceIndex, ())?;
+    let index = removed_device_base(&entry.identity, &entry.device_hash).ok_or(wasm_error!("device_hash must be 32 bytes"))?;
+    create_link(index, hash.clone(), LinkTypes::RemovedDeviceIndex, ())?;
     Ok(hash)
 }
 
 /// Every EnrollmentKey record of an identity.
 #[hdk_extern]
 pub fn get_enrollment_keys(identity: AgentPubKey) -> ExternResult<Vec<Record>> {
-    records_linked_from(&identity, LinkTypes::IdentityToEnrollmentKeys)
+    let identity = identity_base(&identity);
+    let mut out = Vec::new();
+    for record in records_linked_from(&identity, LinkTypes::IdentityToEnrollmentKeys)? {
+        if enrollment_key_of(&record, &identity)?.is_some() {
+            out.push(record);
+        }
+    }
+    Ok(out)
 }
 
 /// Every EnrollmentCancelled record of an identity.
 #[hdk_extern]
 pub fn get_enrollment_cancellations(identity: AgentPubKey) -> ExternResult<Vec<Record>> {
-    records_linked_from(&identity, LinkTypes::IdentityToCancellations)
+    let identity = identity_base(&identity);
+    let mut out = Vec::new();
+    for record in records_linked_from(&identity, LinkTypes::IdentityToCancellations)? {
+        let Some(c) = typed::<EnrollmentCancelled>(&record, UnitEntryTypes::EnrollmentCancelled)? else { continue };
+        if c.identity == identity && verifies(c.identity.get_raw_32(), &c.identity_signature, &enrollment_cancel_statement(&c.identity, &c.enrollment_key, c.at))? {
+            out.push(record);
+        }
+    }
+    Ok(out)
 }
 
 /// Every DeviceRemoved record of an identity.
 #[hdk_extern]
 pub fn get_removals(identity: AgentPubKey) -> ExternResult<Vec<Record>> {
-    records_linked_from(&identity, LinkTypes::IdentityToRemovals)
+    let identity = identity_base(&identity);
+    let mut out = Vec::new();
+    for record in records_linked_from(&identity, LinkTypes::IdentityToRemovals)? {
+        if typed::<DeviceRemoved>(&record, UnitEntryTypes::DeviceRemoved)?.is_some_and(|r| r.identity == identity) {
+            out.push(record);
+        }
+    }
+    Ok(out)
 }
 
-/// The removal record for a device key, if that device was removed
-/// (the verifier hashes the key it was shown).
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RemovalForDeviceInput {
+    pub identity: AgentPubKey,
+    /// The device key's 32 bytes, as the verifier was shown it.
+    pub device_key: Vec<u8>,
+}
+
+/// The identity's removal of a device, if it removed it. A removal another
+/// identity wrote of the same device key is not this identity's, and is
+/// not found here.
 #[hdk_extern]
-pub fn get_removal_for_device(device_key: Vec<u8>) -> ExternResult<Option<Record>> {
-    if device_key.len() != 32 {
+pub fn get_removal_for_device(input: RemovalForDeviceInput) -> ExternResult<Option<Record>> {
+    if input.device_key.len() != 32 {
         return Err(wasm_error!("device_key must be 32 bytes"));
     }
-    let base = removed_device_base(&device_hash_of(&device_key));
+    let identity = identity_base(&input.identity);
+    let device_hash = device_hash_of(&input.device_key);
+    let base = removed_device_base(&identity, &device_hash).ok_or(wasm_error!("device_key must be 32 bytes"))?;
     let links = get_links(LinkQuery::try_new(base, LinkTypes::RemovedDeviceIndex)?, GetStrategy::default())?;
     for link in links {
         if let Some(hash) = record_hash_from(link) {
             if let Some(record) = get(hash, GetOptions::default())? {
-                return Ok(Some(record));
+                if typed::<DeviceRemoved>(&record, UnitEntryTypes::DeviceRemoved)?.is_some_and(|r| r.identity == identity && r.device_hash == device_hash) {
+                    return Ok(Some(record));
+                }
             }
         }
     }
@@ -224,18 +275,19 @@ pub fn get_removal_for_device(device_key: Vec<u8>) -> ExternResult<Option<Record
 pub fn enrollment_key_in_force(input: InForceInput) -> ExternResult<Option<EnrollmentKeyInForce>> {
     let keys = get_enrollment_keys(input.identity.clone())?;
     let cancellations = get_enrollment_cancellations(input.identity)?;
-    let cancelled: Vec<ActionHash> = cancellations
-        .iter()
-        .filter_map(|r| r.entry().to_app_option::<EnrollmentCancelled>().ok().flatten())
-        .map(|c| c.enrollment_record)
-        .collect();
+    let mut cancelled: Vec<ActionHash> = Vec::new();
+    for record in &cancellations {
+        if let Some(c) = typed::<EnrollmentCancelled>(record, UnitEntryTypes::EnrollmentCancelled)? {
+            cancelled.push(c.enrollment_record);
+        }
+    }
     let mut best: Option<EnrollmentKeyInForce> = None;
     for record in keys {
         let hash = record.action_address().clone();
         if cancelled.contains(&hash) {
             continue;
         }
-        let Some(key) = record.entry().to_app_option::<EnrollmentKey>().ok().flatten() else { continue };
+        let Some(key) = typed::<EnrollmentKey>(&record, UnitEntryTypes::EnrollmentKey)? else { continue };
         if key.effective_at > input.at {
             continue;
         }

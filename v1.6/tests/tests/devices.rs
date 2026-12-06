@@ -8,7 +8,7 @@
 //! a removal by an enrollment key not yet in force, a device removing itself.
 
 use devices_coordinator::{
-    CancelEnrollmentKeyInput, EnrollmentKeyInForce, InForceInput, RegisterEnrollmentKeyInput, RemoveDeviceInput,
+    CancelEnrollmentKeyInput, EnrollmentKeyInForce, InForceInput, RegisterEnrollmentKeyInput, RemovalForDeviceInput, RemoveDeviceInput,
 };
 use devices_integrity::{
     certificate_statement, device_hash_of, enrollment_cancel_statement, enrollment_statement, removal_statement,
@@ -161,11 +161,11 @@ async fn device_records() {
             signature: identity.sign(&removal_statement(&identity.agent(), &device_hash_of(&stolen.public()), t2)),
         })
         .await;
-    let found: Option<Record> = conductor.call(&zome, "get_removal_for_device", stolen.public()).await;
+    let found: Option<Record> = conductor.call(&zome, "get_removal_for_device", RemovalForDeviceInput { identity: identity.agent(), device_key: stolen.public() }).await;
     let removed: DeviceRemoved = decode(&found.expect("the removal is found by the device key"));
     assert_eq!(removed.device_hash, device_hash_of(&stolen.public()));
     assert_eq!(removed.at, t2);
-    let none: Option<Record> = conductor.call(&zome, "get_removal_for_device", other.public()).await;
+    let none: Option<Record> = conductor.call(&zome, "get_removal_for_device", RemovalForDeviceInput { identity: identity.agent(), device_key: other.public() }).await;
     assert!(none.is_none());
     let all: Vec<Record> = conductor.call(&zome, "get_removals", identity.agent()).await;
     assert_eq!(all.len(), 1);
@@ -249,6 +249,86 @@ async fn removal_reaches_a_verifier_on_another_conductor() {
         })
         .await;
     await_consistency([&alice, &bob]).await.expect("the removal reaches bob");
-    let found: Option<Record> = b.call(&bob.zome("devices"), "get_removal_for_device", stolen.public()).await;
+    let found: Option<Record> = b.call(&bob.zome("devices"), "get_removal_for_device", RemovalForDeviceInput { identity: identity.agent(), device_key: stolen.public() }).await;
     assert!(found.is_some(), "a verifier on another conductor finds the tombstone");
+}
+
+#[derive(serde::Serialize, Debug)]
+struct DeviceLinkInput {
+    identity: AgentPubKey,
+    device_hash: Vec<u8>,
+    target: ActionHash,
+    kind: String,
+}
+
+/// What a stranger tries with a coordinator of their own on the same
+/// network: their own true records filed under someone else's identity or
+/// device, and deletes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_records_say_nothing_about_another_identity() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../workdir-test/flowsta_identity_v1_6.dna");
+    let ours = SweetDnaFile::from_bundle(&path).await.unwrap();
+    let mut hostile = SweetDnaFile::from_bundle(&path).await.unwrap();
+    let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wasm32-unknown-unknown/release");
+    let mut zomes = Vec::new();
+    let mut wasms = Vec::new();
+    for (zome, file) in [("devices", "devices_coordinator.wasm"), ("hostile", "devices_hostile_test.wasm")] {
+        let wasm = DnaWasm::from(std::fs::read(release.join(file)).unwrap_or_else(|_| panic!("{file} is built")));
+        let hash = holo_hash::WasmHash::with_data(&wasm).await;
+        zomes.push((ZomeName::from(zome), ZomeDef::Wasm(WasmZomeDef::new(hash, Some(vec!["devices_integrity".into()]))).into()));
+        wasms.push(wasm);
+    }
+    hostile.update_coordinators(zomes, wasms).await.unwrap();
+    assert_eq!(ours.dna_hash(), hostile.dna_hash());
+    let mut conductor = SweetConductor::standard().await;
+    let cell = conductor.setup_app("identity", [&ours]).await.unwrap().into_cells().remove(0);
+    let mallory = conductor.setup_app("mallory", [&hostile]).await.unwrap().into_cells().remove(0);
+    let (zome, mz, mh) = (cell.zome("devices"), mallory.zome("devices"), mallory.zome("hostile"));
+    let (victim, thief, laptop, thiefs_key) = (Key::new(), Key::new(), Key::new(), Key::new());
+    let t: i64 = 1_790_000_000_000;
+
+    // The thief's own records, each true of the thief's own identity: an
+    // enrollment key, and a "removal" of the victim's laptop.
+    let enrollment: ActionHash = conductor
+        .call(&mz, "register_enrollment_key", RegisterEnrollmentKeyInput {
+            identity: thief.agent(), enrollment_key: thiefs_key.public(), created_at: t, previous: None,
+            identity_signature: thief.sign(&enrollment_statement(&thief.agent(), &thiefs_key.public(), t)),
+        })
+        .await;
+    let removal: ActionHash = conductor
+        .call(&mz, "remove_device", RemoveDeviceInput {
+            identity: thief.agent(), device_key: laptop.public(), at: t, signer: RemovalSigner::Identity,
+            signature: thief.sign(&removal_statement(&thief.agent(), &device_hash_of(&laptop.public()), t)),
+        })
+        .await;
+
+    // The victim's laptop is not removed: the thief's removal is the thief's.
+    let ask = || RemovalForDeviceInput { identity: victim.agent(), device_key: laptop.public() };
+    let found: Option<Record> = conductor.call(&zome, "get_removal_for_device", ask()).await;
+    assert!(found.is_none(), "another identity's removal of the same device key is not this identity's");
+
+    // Filed under the victim: refused, each way.
+    let link = |target: &ActionHash, kind: &str| DeviceLinkInput { identity: victim.agent(), device_hash: device_hash_of(&laptop.public()), target: target.clone(), kind: kind.into() };
+    for (target, kind, why) in [
+        (&enrollment, "enrollment", "start from what its record names"),
+        (&removal, "removal", "start from what its record names"),
+        (&removal, "removed-index", "start from what its record names"),
+        // A record of one kind where another kind is read.
+        (&removal, "enrollment", "the kind of record it is for"),
+        (&enrollment, "removal", "the kind of record it is for"),
+        (&enrollment, "removed-index", "the kind of record it is for"),
+        (&enrollment, "cancellation", "the kind of record it is for"),
+    ] {
+        let r: Result<ActionHash, _> = conductor.call_fallible(&mh, "device_link", link(target, kind)).await;
+        let e = format!("{:?}", r.expect_err(kind));
+        assert!(e.contains(why), "{kind}: expected \"{why}\", got {e}");
+    }
+    let found: Option<Record> = conductor.call(&zome, "get_removal_for_device", ask()).await;
+    assert!(found.is_none());
+    let in_force: Option<EnrollmentKeyInForce> = conductor.call(&zome, "enrollment_key_in_force", InForceInput { identity: victim.agent(), at: t + 1 }).await;
+    assert!(in_force.is_none(), "the victim has no enrollment key, whatever a stranger wrote");
+
+    // And nothing of anyone's is deleted.
+    let r: Result<ActionHash, _> = conductor.call_fallible(&mh, "delete_record", removal.clone()).await;
+    assert!(format!("{:?}", r.expect_err("delete")).contains("cannot be deleted"));
 }

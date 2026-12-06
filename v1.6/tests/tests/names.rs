@@ -14,9 +14,9 @@
 use ed25519_dalek::{Signer, SigningKey};
 use holochain::prelude::*;
 use holochain::sweettest::*;
-use names_coordinator::{GrantInput, NameStanding, NamesKeyEndedInput, NamesKeyInput, ReleaseInput};
+use names_coordinator::{GrantInput, NameStanding, NamesKeyEndedInput, ReleaseInput};
 use names_integrity::{
-    granted_statement, name_hash_of, names_key_ended_statement, names_key_statement, released_statement, NameGranted, NameReleased, ReleaseSigner,
+    granted_statement, name_hash_of, names_key_ended_statement, names_key_statement, release_tag, released_statement, NameGranted, NameReleased, NamesKey, ReleaseSigner,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -77,31 +77,32 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
-fn grant(names: &Key, identity: &Key, name: &str, at: i64) -> GrantInput {
+/// The root key's naming of a names key.
+fn named(root: &Key, key: &Key, from: i64) -> NamesKey {
+    NamesKey { key: key.public(), from, root_signature: root.sign(&names_key_statement(&key.public(), from)) }
+}
+
+fn grant(names: &Key, key: &NamesKey, identity: &Key, name: &str, at: i64) -> GrantInput {
     let hash = name_hash_of(name);
     GrantInput {
         identity: identity.agent(),
         signature: names.sign(&granted_statement(&identity.agent(), &hash, at)),
         name_hash: hash,
         granted_at: at,
-        names_key: names.public(),
+        names_key: key.clone(),
         name: Some(name.to_string()),
     }
 }
 
-fn release(signer: &Key, names_key: Option<&Key>, identity: &Key, name: &str, at: i64) -> ReleaseInput {
+fn release(signer: &Key, key: Option<&NamesKey>, identity: &Key, name: &str, at: i64) -> ReleaseInput {
     let hash = name_hash_of(name);
     ReleaseInput {
         identity: identity.agent(),
         signature: signer.sign(&released_statement(&identity.agent(), &hash, at)),
         name_hash: hash,
         released_at: at,
-        names_key: names_key.map(Key::public),
+        names_key: key.cloned(),
     }
-}
-
-fn names_key(root: &Key, key: &Key, from: i64) -> NamesKeyInput {
-    NamesKeyInput { key: key.public(), from, root_signature: root.sign(&names_key_statement(&key.public(), from)) }
 }
 
 async fn refused<I: serde::Serialize + std::fmt::Debug>(conductor: &SweetConductor, zome: &SweetZome, f: &str, input: I, expect: &str) {
@@ -128,47 +129,34 @@ struct LinkInput {
     identity: Option<AgentPubKey>,
     target: ActionHash,
     kind: String,
+    tag: Vec<u8>,
 }
 
-/// A names key counts only as the root key named it.
+/// A names key is ended by the root key alone.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_names_key_is_named_and_ended_by_the_root_key_alone() {
+async fn a_names_key_is_ended_by_the_root_key_alone() {
     let (ours, _) = dnas().await;
     let mut conductor = SweetConductor::standard().await;
     let cell = conductor.setup_app("names", [&ours]).await.unwrap().into_cells().remove(0);
     let zome = cell.zome(ZOME);
     let (root, names, stranger) = (Key::root(), Key::new(), Key::new());
     let t = now();
-
-    // Signed by itself, or by anyone who is not the root key: refused.
-    refused(&conductor, &zome, "publish_names_key", names_key(&names, &names, t), "not signed by the root key").await;
-    refused(&conductor, &zome, "publish_names_key", names_key(&stranger, &names, t), "not signed by the root key").await;
-    // The root key's statement for another key or another start does not carry over.
-    let mut moved = names_key(&root, &names, t);
-    moved.from = t - 1;
-    refused(&conductor, &zome, "publish_names_key", moved, "not signed by the root key").await;
-    let mut other = names_key(&root, &names, t);
-    other.key = stranger.public();
-    refused(&conductor, &zome, "publish_names_key", other, "not signed by the root key").await;
-
-    let none: Option<Record> = conductor.call(&zome, "get_names_key", names.public()).await;
-    assert!(none.is_none());
-    let record: ActionHash = conductor.call(&zome, "publish_names_key", names_key(&root, &names, t)).await;
-    let again: ActionHash = conductor.call(&zome, "publish_names_key", names_key(&root, &names, t)).await;
-    assert_eq!(record, again, "a names key is written once");
-    let found: Option<Record> = conductor.call(&zome, "get_names_key", names.public()).await;
-    assert_eq!(found.unwrap().action_address(), &record);
-
-    // Ending it: the root key only, and not at a time still to come.
     let ended = |signer: &Key, at: i64| NamesKeyEndedInput { key: names.public(), at, root_signature: signer.sign(&names_key_ended_statement(&names.public(), at)) };
     refused(&conductor, &zome, "end_names_key", ended(&names, t), "not signed by the root key").await;
     refused(&conductor, &zome, "end_names_key", ended(&stranger, t), "not signed by the root key").await;
     refused(&conductor, &zome, "end_names_key", ended(&root, t + 3_600_000), "a time still to come").await;
+    let mut other_key = ended(&root, t);
+    other_key.key = stranger.public();
+    refused(&conductor, &zome, "end_names_key", other_key, "not signed by the root key").await;
     let none: Option<Record> = conductor.call(&zome, "get_names_key_ended", names.public()).await;
     assert!(none.is_none());
-    let _: ActionHash = conductor.call(&zome, "end_names_key", ended(&root, t)).await;
+    let first: ActionHash = conductor.call(&zome, "end_names_key", ended(&root, t)).await;
+    let again: ActionHash = conductor.call(&zome, "end_names_key", ended(&root, t)).await;
+    assert_eq!(first, again, "written once");
     let some: Option<Record> = conductor.call(&zome, "get_names_key_ended", names.public()).await;
     assert!(some.is_some());
+    let other: Option<Record> = conductor.call(&zome, "get_names_key_ended", stranger.public()).await;
+    assert!(other.is_none());
 }
 
 /// Grants and releases: what is taken, what is refused, and how a name reads.
@@ -181,106 +169,120 @@ async fn a_name_is_held_by_its_latest_grant_that_was_not_released() {
     let (zome, mh) = (cell.zome(ZOME), mallory.zome("hostile"));
     let (root, names, dana, acme, stranger) = (Key::root(), Key::new(), Key::new(), Key::new(), Key::new());
     let t = now() - 60_000;
-    let key_record: ActionHash = conductor.call(&zome, "publish_names_key", names_key(&root, &names, t)).await;
+    let key = named(&root, &names, t);
 
     assert_eq!(standing(&conductor, &zome, "dana").await, (None, false));
 
     // ── What is refused ──
-    // A key the root key never named has no record to point at.
-    refused(&conductor, &zome, "publish_grant", grant(&stranger, &dana, "dana", t + 1), "no record of that names key").await;
-    // Named as the names key's, signed by someone else (a stranger, or the person granting themself a name).
+    // A names key the root key did not name: one that names itself, one a
+    // stranger names, and the root key's word moved to another key or start.
+    for unnamed in [named(&stranger, &stranger, t), named(&names, &names, t), NamesKey { key: stranger.public(), ..key.clone() }, NamesKey { from: t - 5, ..key.clone() }] {
+        refused(&conductor, &zome, "publish_grant", grant(&stranger, &unnamed, &dana, "dana", t + 1), "not signed by the root key").await;
+        refused(&conductor, &zome, "publish_release", release(&stranger, Some(&unnamed), &dana, "dana", t + 1), "not signed by the root key").await;
+    }
+    // A real names key, signed by someone else (a stranger, or the person granting themself a name).
     for forger in [&stranger, &dana] {
-        let mut forged = grant(forger, &dana, "dana", t + 1);
-        forged.names_key = names.public();
-        refused(&conductor, &zome, "publish_grant", forged, "not signed by the names key").await;
+        refused(&conductor, &zome, "publish_grant", grant(forger, &key, &dana, "dana", t + 1), "not signed by the names key").await;
     }
     // A true grant with anything in it changed.
-    let mut other_identity = grant(&names, &dana, "dana", t + 1);
+    let mut other_identity = grant(&names, &key, &dana, "dana", t + 1);
     other_identity.identity = acme.agent();
     refused(&conductor, &zome, "publish_grant", other_identity, "not signed by the names key").await;
-    let mut other_time = grant(&names, &dana, "dana", t + 1);
+    let mut other_time = grant(&names, &key, &dana, "dana", t + 1);
     other_time.granted_at = t + 2;
     refused(&conductor, &zome, "publish_grant", other_time, "not signed by the names key").await;
-    let mut other_name = grant(&names, &dana, "dana", t + 1);
+    let mut other_name = grant(&names, &key, &dana, "dana", t + 1);
     other_name.name_hash = name_hash_of("acme");
     other_name.name = None;
     refused(&conductor, &zome, "publish_grant", other_name, "not signed by the names key").await;
     // A name spelled out that is not the one granted, or not a name.
-    let mut wrong_name = grant(&names, &dana, "dana", t + 1);
+    let mut wrong_name = grant(&names, &key, &dana, "dana", t + 1);
     wrong_name.name = Some("acme".into());
     refused(&conductor, &zome, "publish_grant", wrong_name, "does not hash to name_hash").await;
     for bad in ["Dana", "2dana", "da na", ""] {
-        let mut bad_name = grant(&names, &dana, "dana", t + 1);
+        let mut bad_name = grant(&names, &key, &dana, "dana", t + 1);
         bad_name.name = Some(bad.into());
         refused(&conductor, &zome, "publish_grant", bad_name, "not in the form of a name").await;
     }
     // Dated before its names key began, or at a time still to come.
-    refused(&conductor, &zome, "publish_grant", grant(&names, &dana, "dana", t - 1), "before its names key began").await;
-    refused(&conductor, &zome, "publish_grant", grant(&names, &dana, "dana", now() + 3_600_000), "a time still to come").await;
-    // A stranger's own write, pointing at something that is not a names key.
-    let real: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &dana, "dana", t + 1)).await;
-    let as_written = |key_record: ActionHash, signer: &Key, at: i64| {
-        let hash = name_hash_of("dana");
-        NameGranted { identity: acme.agent(), signature: signer.sign(&granted_statement(&acme.agent(), &hash, at)), name_hash: hash, granted_at: at, key_record, name: None }
-    };
-    refused(&conductor, &mh, "write_grant", as_written(real.clone(), &stranger, t + 5), "must name a NamesKey record").await;
-    refused(&conductor, &mh, "write_grant", as_written(key_record.clone(), &stranger, t + 5), "not signed by the names key").await;
+    refused(&conductor, &zome, "publish_grant", grant(&names, &key, &dana, "dana", t - 1), "before its names key began").await;
+    refused(&conductor, &zome, "publish_grant", grant(&names, &key, &dana, "dana", now() + 3_600_000), "a time still to come").await;
 
     // ── What is taken ──
-    let again: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &dana, "dana", t + 1)).await;
+    let real: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &key, &dana, "dana", t + 1)).await;
+    let again: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &key, &dana, "dana", t + 1)).await;
     assert_eq!(real, again, "the same grant is written once");
+    let mut unnamed = grant(&names, &key, &dana, "dana", t + 1);
+    unnamed.name = None;
+    let without_name: ActionHash = conductor.call(&zome, "publish_grant", unnamed).await;
+    assert_eq!(real, without_name, "the grant that spells the name out stands for the one that does not");
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(dana.agent()), false));
     let mine: Vec<Record> = conductor.call(&zome, "get_grants_for_identity", dana.agent()).await;
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].entry().to_app_option::<NameGranted>().unwrap().unwrap().name.as_deref(), Some("dana"));
-    // The same true grant written by a stranger says the same thing.
-    let copy = NameGranted { identity: dana.agent(), name_hash: name_hash_of("dana"), granted_at: t + 1, key_record: key_record.clone(), signature: names.sign(&granted_statement(&dana.agent(), &name_hash_of("dana"), t + 1)), name: Some("dana".into()) };
+    // The same true grant written by a stranger says the same thing, and a
+    // reader counts it once.
+    let signature = names.sign(&granted_statement(&dana.agent(), &name_hash_of("dana"), t + 1));
+    let copy = NameGranted { identity: dana.agent(), name_hash: name_hash_of("dana"), granted_at: t + 1, names_key: key.clone(), signature: signature.clone(), name: None };
     let _: ActionHash = conductor.call(&mh, "write_grant", copy.clone()).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(dana.agent()), false));
+    let found: Vec<Record> = conductor.call(&zome, "get_grants_for_name", name_hash_of("dana")).await;
+    assert_eq!(found.len(), 1, "copies of one grant are one grant to a reader");
 
     // ── A stranger cannot unmake or move a record ──
     refused(&conductor, &mh, "delete_record", real.clone(), "cannot be deleted").await;
-    refused(&conductor, &mh, "delete_record", key_record.clone(), "cannot be deleted").await;
     refused(&conductor, &mh, "update_grant", UpdateGrantInput { original: real.clone(), grant: copy.clone() }, "cannot be updated").await;
     let r: Result<u32, _> = conductor.call_fallible(&mh, "remove_name_links", name_hash_of("dana")).await;
     assert!(format!("{:?}", r.expect_err("remove_name_links")).contains("cannot be removed"));
-    // Dana's grant filed under another name, another identity, or as another kind of record.
-    let link = |base_32: Vec<u8>, identity: Option<AgentPubKey>, kind: &str| LinkInput { base_32, identity, target: real.clone(), kind: kind.into() };
-    refused(&conductor, &mh, "link", link(name_hash_of("acme"), None, "name-grants"), "start from what its record names").await;
-    refused(&conductor, &mh, "link", link(vec![], Some(acme.agent()), "identity-grants"), "start from what its record names").await;
-    refused(&conductor, &mh, "link", link(name_hash_of("dana"), None, "name-releases"), "the kind of record it is for").await;
-    refused(&conductor, &mh, "link", link(names.public(), None, "names-key"), "the kind of record it is for").await;
-    refused(&conductor, &mh, "link", link(names.public(), None, "ended-key"), "the kind of record it is for").await;
+    // Dana's grant filed under another name, another identity, as another
+    // kind of record, or under a tag that is not its signature.
+    let link = |base_32: Vec<u8>, identity: Option<AgentPubKey>, kind: &str, tag: Vec<u8>| LinkInput { base_32, identity, target: real.clone(), kind: kind.into(), tag };
+    refused(&conductor, &mh, "link", link(name_hash_of("acme"), None, "name-grants", signature.clone()), "start from what its record names").await;
+    refused(&conductor, &mh, "link", link(vec![], Some(acme.agent()), "identity-grants", signature.clone()), "start from what its record names").await;
+    refused(&conductor, &mh, "link", link(name_hash_of("dana"), None, "name-releases", signature.clone()), "the kind of record it is for").await;
+    refused(&conductor, &mh, "link", link(names.public(), None, "ended-key", signature.clone()), "the kind of record it is for").await;
+    refused(&conductor, &mh, "link", link(name_hash_of("dana"), None, "name-grants", vec![]), "its record's signature as its tag").await;
+    refused(&conductor, &mh, "link", link(name_hash_of("dana"), None, "name-grants", vec![7; 64]), "its record's signature as its tag").await;
 
     // ── Releases ──
     refused(&conductor, &zome, "publish_release", release(&stranger, None, &dana, "dana", t + 10), "not signed by the identity").await;
-    refused(&conductor, &zome, "publish_release", release(&stranger, Some(&names), &dana, "dana", t + 10), "not signed by the names key").await;
+    refused(&conductor, &zome, "publish_release", release(&stranger, Some(&key), &dana, "dana", t + 10), "not signed by the names key").await;
     refused(&conductor, &zome, "publish_release", release(&acme, None, &dana, "dana", t + 10), "not signed by the identity").await;
-    refused(&conductor, &zome, "publish_release", release(&names, Some(&names), &dana, "dana", now() + 3_600_000), "a time still to come").await;
-    refused(&conductor, &zome, "publish_release", release(&names, Some(&names), &dana, "dana", t - 1), "before its names key began").await;
-    let bad_signer = NameReleased { identity: dana.agent(), name_hash: name_hash_of("dana"), released_at: t + 10, signer: ReleaseSigner::NamesKey { key_record: real.clone() }, signature: names.sign(&released_statement(&dana.agent(), &name_hash_of("dana"), t + 10)) };
-    refused(&conductor, &mh, "write_release", bad_signer, "must name a NamesKey record").await;
+    refused(&conductor, &zome, "publish_release", release(&names, Some(&key), &dana, "dana", now() + 3_600_000), "a time still to come").await;
+    refused(&conductor, &zome, "publish_release", release(&names, Some(&key), &dana, "dana", t - 1), "before its names key began").await;
+
+    // Anyone may release a name for themself, held or not. It ends nothing
+    // of Dana's, and a reader does not even fetch it.
+    for at in [t + 2, t + 3, t + 4] {
+        let _: ActionHash = conductor.call(&zome, "publish_release", release(&stranger, None, &stranger, "dana", at)).await;
+    }
+    assert_eq!(standing(&conductor, &zome, "dana").await, (Some(dana.agent()), false));
+    // A stranger's own release filed under Dana's identity in the tag.
+    let theirs = NameReleased { identity: stranger.agent(), name_hash: name_hash_of("dana"), released_at: t + 5, signer: ReleaseSigner::Identity, signature: stranger.sign(&released_statement(&stranger.agent(), &name_hash_of("dana"), t + 5)) };
+    let theirs_hash: ActionHash = conductor.call(&mh, "write_release", theirs.clone()).await;
+    let mut as_danas = dana.public();
+    as_danas.extend_from_slice(&theirs.signature);
+    assert_ne!(as_danas, release_tag(&theirs));
+    refused(&conductor, &mh, "link", LinkInput { base_32: name_hash_of("dana"), identity: None, target: theirs_hash, kind: "name-releases".into(), tag: as_danas }, "its record's signature as its tag").await;
 
     // A release from before the grant ends nothing.
     let _: ActionHash = conductor.call(&zome, "publish_release", release(&dana, None, &dana, "dana", t)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(dana.agent()), false));
     // The name moves: released by the registry, granted to someone else.
-    let _: ActionHash = conductor.call(&zome, "publish_release", release(&names, Some(&names), &dana, "dana", t + 10)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_release", release(&names, Some(&key), &dana, "dana", t + 10)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (None, false), "a released name is nobody's");
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &acme, "dana", t + 20)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &key, &acme, "dana", t + 20)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(acme.agent()), false));
     // The person gives it up themself.
     let _: ActionHash = conductor.call(&zome, "publish_release", release(&acme, None, &acme, "dana", t + 30)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (None, false));
-    let releases: Vec<Record> = conductor.call(&zome, "get_releases_for_name", name_hash_of("dana")).await;
-    assert_eq!(releases.len(), 3);
     let acmes: Vec<Record> = conductor.call(&zome, "get_releases_for_identity", acme.agent()).await;
     assert_eq!(acmes.len(), 1);
 
     // ── Two live grants of one name: the latest holds, and the reader is told ──
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &dana, "shared", t + 40)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &key, &dana, "shared", t + 40)).await;
     assert_eq!(standing(&conductor, &zome, "shared").await, (Some(dana.agent()), false));
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &acme, "shared", t + 50)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&names, &key, &acme, "shared", t + 50)).await;
     assert_eq!(standing(&conductor, &zome, "shared").await, (Some(acme.agent()), true));
 }
 
@@ -294,12 +296,12 @@ async fn an_ended_names_key_no_longer_grants_or_releases() {
     let zome = cell.zome(ZOME);
     let (root, stolen, fresh, dana, acme, thief) = (Key::root(), Key::new(), Key::new(), Key::new(), Key::new(), Key::new());
     let t = now() - 60_000;
-    let _: ActionHash = conductor.call(&zome, "publish_names_key", names_key(&root, &stolen, t)).await;
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &dana, "dana", t + 1)).await;
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &acme, "acme", t + 1)).await;
+    let old = named(&root, &stolen, t);
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &old, &dana, "dana", t + 1)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &old, &acme, "acme", t + 1)).await;
     // The thief, holding the key, takes one name and releases another.
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &thief, "dana", t + 100)).await;
-    let _: ActionHash = conductor.call(&zome, "publish_release", release(&stolen, Some(&stolen), &acme, "acme", t + 100)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &old, &thief, "dana", t + 100)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_release", release(&stolen, Some(&old), &acme, "acme", t + 100)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(thief.agent()), true), "seen as a conflict at once");
     assert_eq!(standing(&conductor, &zome, "acme").await, (None, false));
 
@@ -310,13 +312,13 @@ async fn an_ended_names_key_no_longer_grants_or_releases() {
         .call(&zome, "end_names_key", NamesKeyEndedInput { key: stolen.public(), at: end, root_signature: root.sign(&names_key_ended_statement(&stolen.public(), end)) })
         .await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (None, false), "nothing the ended key signed counts");
-    let _: ActionHash = conductor.call(&zome, "publish_names_key", names_key(&root, &fresh, end)).await;
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&fresh, &dana, "dana", end + 1)).await;
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&fresh, &acme, "acme", end + 1)).await;
+    let new = named(&root, &fresh, end);
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&fresh, &new, &dana, "dana", end + 1)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&fresh, &new, &acme, "acme", end + 1)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(dana.agent()), false));
     assert_eq!(standing(&conductor, &zome, "acme").await, (Some(acme.agent()), false), "the thief's release does not count either");
     // The thief keeps signing, with any date: still nothing.
-    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &thief, "dana", end + 2)).await;
+    let _: ActionHash = conductor.call(&zome, "publish_grant", grant(&stolen, &old, &thief, "dana", end + 2)).await;
     assert_eq!(standing(&conductor, &zome, "dana").await, (Some(dana.agent()), false));
 }
 
@@ -330,10 +332,8 @@ async fn a_name_is_found_from_another_conductor() {
     conductors.exchange_peer_info().await;
     let (root, names, dana) = (Key::root(), Key::new(), Key::new());
     let t = now() - 60_000;
-    let _: ActionHash = conductors[0].call(&writer.zome(ZOME), "publish_names_key", names_key(&root, &names, t)).await;
-    let _: ActionHash = conductors[0].call(&writer.zome(ZOME), "publish_grant", grant(&names, &dana, "dana", t + 1)).await;
+    let key = named(&root, &names, t);
+    let _: ActionHash = conductors[0].call(&writer.zome(ZOME), "publish_grant", grant(&names, &key, &dana, "dana", t + 1)).await;
     await_consistency([&writer, &reader]).await.expect("the grant reaches the reader");
     assert_eq!(standing(&conductors[1], &reader.zome(ZOME), "dana").await, (Some(dana.agent()), false));
-    let found: Option<Record> = conductors[1].call(&reader.zome(ZOME), "get_names_key", names.public()).await;
-    assert!(found.is_some());
 }

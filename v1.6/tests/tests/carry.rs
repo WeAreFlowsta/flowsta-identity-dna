@@ -10,7 +10,7 @@
 //! Needs both bundles: `./build.sh` in `v1.5` and in `v1.6`.
 
 use devices_coordinator::{
-    CancelEnrollmentKeyInput, CarryRemovalInput, EnrollmentKeyInForce, InForceInput, RegisterEnrollmentKeyInput, RemoveDeviceInput,
+    CancelEnrollmentKeyInput, CarryRemovalInput, EnrollmentKeyInForce, InForceInput, RegisterEnrollmentKeyInput, RemovalForDeviceInput, RemoveDeviceInput,
 };
 use devices_integrity::{
     certificate_statement, device_hash_of, enrollment_cancel_statement, enrollment_statement, removal_statement, DeviceCertificate, DeviceRemoved,
@@ -195,7 +195,7 @@ async fn an_identitys_device_records_are_carried_from_v1_5_as_they_were_signed()
     let third: Option<EnrollmentKeyInForce> = conductor.call(&new, "enrollment_key_in_force", InForceInput { identity: i.clone(), at: t0 + 30 * day }).await;
     assert_eq!(third.unwrap().enrollment_key, e3.public());
     for (device, removed) in [(&phone, true), (&tablet, true), (&watch, true), (&laptop, false)] {
-        let found: Option<Record> = conductor.call(&new, "get_removal_for_device", device.public()).await;
+        let found: Option<Record> = conductor.call(&new, "get_removal_for_device", RemovalForDeviceInput { identity: i.clone(), device_key: device.public() }).await;
         assert_eq!(found.is_some(), removed);
     }
 
@@ -213,6 +213,6 @@ async fn an_identitys_device_records_are_carried_from_v1_5_as_they_were_signed()
         .call_fallible(&new, "carry_removal", CarryRemovalInput { identity: i.clone(), device_hash: device_hash_of(&laptop.public()), at: real.at, signer: RemovalSigner::Identity, signature: real.signature.clone() })
         .await;
     assert!(format!("{:?}", forged.expect_err("a removal of another device")).contains("not signed by the identity"));
-    let found: Option<Record> = conductor.call(&new, "get_removal_for_device", laptop.public()).await;
+    let found: Option<Record> = conductor.call(&new, "get_removal_for_device", RemovalForDeviceInput { identity: i.clone(), device_key: laptop.public() }).await;
     assert!(found.is_none());
 }
