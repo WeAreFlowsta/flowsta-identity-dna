@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 async fn dna(version: &str) -> DnaFile {
-    let file = format!("../../v{}/workdir/flowsta_identity_v{}.dna", version, version.replace('.', "_"));
+    // v1.6 with the test root key: the same zomes as the one that ships.
+    let workdir = if version == "1.6" { "workdir-test" } else { "workdir" };
+    let file = format!("../../v{}/{}/flowsta_identity_v{}.dna", version, workdir, version.replace('.', "_"));
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
     SweetDnaFile::from_bundle(&path).await.unwrap_or_else(|e| panic!("the v{version} bundle loads (run its build.sh first): {e:?}"))
 }

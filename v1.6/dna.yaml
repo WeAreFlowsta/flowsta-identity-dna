@@ -4,11 +4,12 @@ name: flowsta_identity_v1_6
 integrity:
   network_seed: "flowsta-identity-network-v1.6"
   properties:
-    # The root key that names the names keys (zomes/names). DEVELOPMENT
-    # VALUE: the key of the seed SHA-256("flowsta-names-root-development"),
-    # which anyone can work out. It is replaced by the real root key before
-    # this version is frozen and released.
-    names_root: "fHZLvoWGtRSyT/s1t5zpt32jULpH1DzQrrFk+HNYyJM="
+    # The root key that names the names keys (zomes/names): its public
+    # half, standard base64. This is the production network's. build.sh
+    # also packs the same zomes with the staging root key and with a test
+    # root key (workdir-staging, workdir-test); each is a network of its
+    # own, because the root key is part of what a network is.
+    names_root: "zfTi0I1e0yQg0kDEzjAmXXn0rYHAJCRg+orm2Kb57P8="
   zomes:
     - name: agent_linking_integrity
       path: agent_linking_integrity.wasm

@@ -2,6 +2,7 @@
 target/
 *.wasm
 workdir/
+workdir-*/
 dnas/
 *.happ
 *.dna

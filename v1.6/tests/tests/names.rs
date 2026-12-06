@@ -1,5 +1,6 @@
 //! The names zome of Flowsta Identity DNA v1.6 on a real Holochain 0.7.1
-//! conductor, from the packed bundle (`../workdir/flowsta_identity_v1_6.dna`).
+//! conductor, from the packed bundle (`../workdir-test/flowsta_identity_v1_6.dna`:
+//! the zomes that ship, under the test root key).
 //!
 //! Every rule with the write it must refuse, the readers' rule
 //! (`resolve_name`), and a stranger's own coordinator (`tests/hostile`,
@@ -24,8 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ZOME: &str = "names";
 
 async fn dna_with(coordinators: &[(&str, &str)]) -> DnaFile {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../workdir/flowsta_identity_v1_6.dna");
-    let mut dna = SweetDnaFile::from_bundle(&path).await.expect("v1.6/workdir/flowsta_identity_v1_6.dna loads (run build.sh first)");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../workdir-test/flowsta_identity_v1_6.dna");
+    let mut dna = SweetDnaFile::from_bundle(&path).await.expect("v1.6/workdir-test/flowsta_identity_v1_6.dna loads (run build.sh first)");
     let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wasm32-unknown-unknown/release");
     let mut zomes = Vec::new();
     let mut wasms = Vec::new();
@@ -56,7 +57,7 @@ impl Key {
     fn new() -> Self {
         Key { signing: SigningKey::generate(&mut rand::rngs::OsRng) }
     }
-    /// The development root key the bundle's properties name.
+    /// The test root key the test bundle's properties name.
     fn root() -> Self {
         let seed: [u8; 32] = Sha256::digest(b"flowsta-names-root-development").into();
         Key { signing: SigningKey::from_bytes(&seed) }

@@ -1,7 +1,7 @@
 //! Flowsta Identity DNA v1.6 on a real Holochain 0.7.1 conductor.
 //!
-//! Loads the packed bundle from `../workdir/flowsta_identity_v1_6.dna` (the
-//! bytes that ship). Covers every "valid when" row of the devices zome,
+//! Loads the packed bundle from `../workdir-test/flowsta_identity_v1_6.dna` (the
+//! zomes that ship, under the test root key). Covers every "valid when" row of the devices zome,
 //! whose rules are v1.5's unchanged, plus the
 //! attack rows that validation decides: forged signatures, a second
 //! enrollment key without the seven-day delay, a cancellation after effect,
@@ -20,10 +20,10 @@ use holochain::sweettest::*;
 use std::path::Path;
 
 async fn dna() -> DnaFile {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../workdir/flowsta_identity_v1_6.dna");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../workdir-test/flowsta_identity_v1_6.dna");
     SweetDnaFile::from_bundle(&path)
         .await
-        .expect("v1.6/workdir/flowsta_identity_v1_6.dna loads (run build.sh first)")
+        .expect("v1.6/workdir-test/flowsta_identity_v1_6.dna loads (run build.sh first)")
 }
 
 /// An app-side key (identity, enrollment or device): the Vault holds these;

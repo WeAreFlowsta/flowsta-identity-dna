@@ -56,8 +56,26 @@ ${HC:-hc-0.7} dna pack workdir
 echo "Packing hApp..."
 ${HC:-hc-0.7} app pack workdir
 
+# The same zomes under another root key: a network of its own.
+#   staging: Flowsta's staging servers and staging builds.
+#   test:    the key of the seed SHA-256("flowsta-names-root-development"),
+#            which anyone can work out; the tests sign with it.
+PRODUCTION_ROOT="zfTi0I1e0yQg0kDEzjAmXXn0rYHAJCRg+orm2Kb57P8="
+variant() {
+    local dir="workdir-$1" root="$2"
+    rm -rf "$dir" && mkdir -p "$dir"
+    cp workdir/*.wasm happ.yaml "$dir/"
+    grep -q "names_root: \"$PRODUCTION_ROOT\"" dna.yaml || { echo "Error: dna.yaml does not name the production root key"; exit 1; }
+    sed "s|names_root: \"$PRODUCTION_ROOT\"|names_root: \"$root\"|" dna.yaml > "$dir/dna.yaml"
+    ${HC:-hc-0.7} dna pack "$dir" > /dev/null
+    ${HC:-hc-0.7} app pack "$dir" > /dev/null
+}
+variant staging "odOcJyqxQLvRjzb4C6pixYmGR3FZPinoCScHmINCE64="
+variant test "fHZLvoWGtRSyT/s1t5zpt32jULpH1DzQrrFk+HNYyJM="
+
 echo ""
 echo "Build complete!"
-echo "  - DNA: workdir/flowsta_identity_v1_6.dna"
-echo "  - hApp: workdir/flowsta_identity_v1_6_happ.happ"
-sha256sum workdir/flowsta_identity_v1_6_happ.happ workdir/flowsta_identity_v1_6.dna
+echo "  - production: workdir/flowsta_identity_v1_6_happ.happ"
+echo "  - staging:    workdir-staging/flowsta_identity_v1_6_happ.happ"
+echo "  - test:       workdir-test/flowsta_identity_v1_6_happ.happ"
+sha256sum workdir/flowsta_identity_v1_6_happ.happ workdir-staging/flowsta_identity_v1_6_happ.happ workdir-test/flowsta_identity_v1_6_happ.happ
