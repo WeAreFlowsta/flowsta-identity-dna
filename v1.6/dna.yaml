@@ -1,0 +1,35 @@
+---
+manifest_version: "0"
+name: flowsta_identity_v1_6
+integrity:
+  network_seed: "flowsta-identity-network-v1.6"
+  properties:
+    # The root key that names the names keys (zomes/names). DEVELOPMENT
+    # VALUE: the key of the seed SHA-256("flowsta-names-root-development"),
+    # which anyone can work out. It is replaced by the real root key before
+    # this version is frozen and released.
+    names_root: "fHZLvoWGtRSyT/s1t5zpt32jULpH1DzQrrFk+HNYyJM="
+  zomes:
+    - name: agent_linking_integrity
+      path: agent_linking_integrity.wasm
+      dependencies: []
+    - name: devices_integrity
+      path: devices_integrity.wasm
+      dependencies: []
+    - name: names_integrity
+      path: names_integrity.wasm
+      dependencies: []
+coordinator:
+  zomes:
+    - name: agent_linking
+      path: agent_linking_coordinator.wasm
+      dependencies:
+        - name: agent_linking_integrity
+    - name: devices
+      path: devices_coordinator.wasm
+      dependencies:
+        - name: devices_integrity
+    - name: names
+      path: names_coordinator.wasm
+      dependencies:
+        - name: names_integrity

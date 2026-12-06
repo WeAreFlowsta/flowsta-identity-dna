@@ -1,0 +1,12 @@
+---
+manifest_version: "0"
+name: flowsta_identity_v1_6_happ
+description: "Flowsta Public Identity DNA v1.6 - device records as v1.5, and usernames as signed statements"
+roles:
+  - name: flowsta_identity_v1_6
+    provisioning:
+      strategy: create
+      deferred: false
+    dna:
+      path: flowsta_identity_v1_6.dna
+      clone_limit: 0
