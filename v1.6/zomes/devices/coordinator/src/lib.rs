@@ -5,6 +5,12 @@
 //! own key only authors) and answers the lookups the verifier rule needs:
 //! an identity's enrollment keys and cancellations, its removals, and
 //! whether a given device key was removed.
+//!
+//! v1.6 adds what carrying an identity's records from v1.5 needs. Every
+//! write answers with the record already there when the same statement was
+//! written before (an identity's devices and any node may each carry the
+//! same records), and `carry_removal` writes a removal by the hash of the
+//! device's key, which is all a removal ever holds.
 use devices_integrity::*;
 use hdk::prelude::*;
 
@@ -82,6 +88,14 @@ fn identity_base(identity: &AgentPubKey) -> AgentPubKey {
     AgentPubKey::from_raw_32(identity.get_raw_32().to_vec())
 }
 
+/// The record among `records` whose entry is `entry`, if one is.
+fn already<T>(records: Vec<Record>, entry: &T) -> Option<ActionHash>
+where
+    T: TryFrom<SerializedBytes, Error = SerializedBytesError> + PartialEq,
+{
+    records.into_iter().find(|r| r.entry().to_app_option::<T>().ok().flatten().as_ref() == Some(entry)).map(|r| r.action_address().clone())
+}
+
 #[hdk_extern]
 pub fn register_enrollment_key(input: RegisterEnrollmentKeyInput) -> ExternResult<ActionHash> {
     let effective_at = match input.previous {
@@ -96,6 +110,9 @@ pub fn register_enrollment_key(input: RegisterEnrollmentKeyInput) -> ExternResul
         previous: input.previous,
         identity_signature: input.identity_signature,
     };
+    if let Some(hash) = already(get_enrollment_keys(entry.identity.clone())?, &entry) {
+        return Ok(hash);
+    }
     let hash = create_entry(&EntryZomes::IntegrityDevices(EntryTypes::EnrollmentKey(entry.clone())))?;
     create_link(entry.identity.clone(), hash.clone(), LinkTypes::IdentityToEnrollmentKeys, ())?;
     Ok(hash)
@@ -110,6 +127,9 @@ pub fn cancel_enrollment_key(input: CancelEnrollmentKeyInput) -> ExternResult<Ac
         at: input.at,
         identity_signature: input.identity_signature,
     };
+    if let Some(hash) = already(get_enrollment_cancellations(entry.identity.clone())?, &entry) {
+        return Ok(hash);
+    }
     let hash = create_entry(&EntryZomes::IntegrityDevices(EntryTypes::EnrollmentCancelled(entry.clone())))?;
     create_link(entry.identity.clone(), hash.clone(), LinkTypes::IdentityToCancellations, ())?;
     Ok(hash)
@@ -120,13 +140,42 @@ pub fn remove_device(input: RemoveDeviceInput) -> ExternResult<ActionHash> {
     if input.device_key.len() != 32 {
         return Err(wasm_error!("device_key must be 32 bytes"));
     }
-    let entry = DeviceRemoved {
+    write_removal(DeviceRemoved {
         identity: identity_base(&input.identity),
         device_hash: device_hash_of(&input.device_key),
         at: input.at,
         signer: input.signer,
         signature: input.signature,
-    };
+    })
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct CarryRemovalInput {
+    pub identity: AgentPubKey,
+    /// SHA-256 of the removed device key's 32 bytes, as the record being
+    /// carried holds it.
+    pub device_hash: Vec<u8>,
+    pub at: i64,
+    /// For a removal an enrollment key signed: that key's record on this
+    /// network.
+    pub signer: RemovalSigner,
+    pub signature: Vec<u8>,
+}
+
+/// Writes a removal that was made on an earlier version of this network,
+/// as it was signed there.
+#[hdk_extern]
+pub fn carry_removal(input: CarryRemovalInput) -> ExternResult<ActionHash> {
+    if input.device_hash.len() != 32 {
+        return Err(wasm_error!("device_hash must be 32 bytes"));
+    }
+    write_removal(DeviceRemoved { identity: identity_base(&input.identity), device_hash: input.device_hash, at: input.at, signer: input.signer, signature: input.signature })
+}
+
+fn write_removal(entry: DeviceRemoved) -> ExternResult<ActionHash> {
+    if let Some(hash) = already(get_removals(entry.identity.clone())?, &entry) {
+        return Ok(hash);
+    }
     let hash = create_entry(&EntryZomes::IntegrityDevices(EntryTypes::DeviceRemoved(entry.clone())))?;
     create_link(entry.identity.clone(), hash.clone(), LinkTypes::IdentityToRemovals, ())?;
     create_link(removed_device_base(&entry.device_hash), hash.clone(), LinkTypes::RemovedDeviceIndex, ())?;
