@@ -1,23 +1,26 @@
 # Security Policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues.**
+Please do not open a public issue for a security problem. Report it privately in one of two ways:
 
-Instead, please email security@flowsta.com with:
+- **GitHub:** open the **Security** tab of this repository and choose **Report a vulnerability**. Only you and we can see the report.
+- **Email:** security@flowsta.com
 
-1. **Description** - Detailed explanation of the vulnerability
-2. **Steps to Reproduce** - How to trigger the issue
-3. **Impact** - Potential consequences (data leakage, DOS, etc.)
-4. **Suggested Fix** - If you have one (optional)
-5. **Your Contact Info** - For follow-up questions
+Please include what you found, the version, the steps to reproduce it, and what it could lead to.
 
-### What to Expect
+## What to expect
 
-- **Initial Response**: Within 48 hours
-- **Status Update**: Within 1 week
-- **Fix Timeline**: Depends on severity (critical issues prioritized)
-- **Credit**: We'll credit you in our security advisories (unless you prefer anonymity)
+- We reply within five working days to say we have your report.
+- We tell you what we found and when a fix is planned.
+- Once a fix is released we publish a security advisory and credit you in it, unless you prefer not to be named.
+- We do not run a bug bounty program and do not pay for reports.
+
+## Please
+
+- Test only with your own accounts, identities and devices.
+- Do not access or change other people's data, and do not disrupt the live service.
+- Give us time to release a fix before you publish.
 
 ## Supported Versions
 
@@ -82,21 +85,6 @@ Holochain agent keys (public keys) are visible on the DHT. This is expected and 
 - They're used for signing DHT operations
 - Private keys are stored securely in Lair keystore
 
-## Disclosure Policy
-
-When we receive a security report:
-
-1. **Acknowledge** - Confirm receipt within 48 hours
-2. **Investigate** - Assess severity and impact
-3. **Fix** - Develop and test a patch
-4. **Notify** - Inform affected users (if applicable)
-5. **Publish** - Release a security advisory
-
-We follow **responsible disclosure**:
-- We'll work with you to understand the issue
-- We won't publicly disclose until a fix is available
-- We'll credit you in our advisory (unless you prefer anonymity)
-
 ## Security Best Practices for Integrators
 
 If you're integrating this DNA into your application:
@@ -138,20 +126,7 @@ If you're integrating this DNA into your application:
 - **November 2025**: Internal review → Identified email_hash vulnerability → Fixed in v1.2
 - **January 2026**: Production deployment review → Multi-node DHT security assessment
 
-## Bug Bounty
-
-We currently don't have a formal bug bounty program, but we deeply appreciate security research and will:
-- Credit you in our security advisories
-- Consider compensation for critical vulnerabilities (case-by-case)
-- Fast-track your contributions
-
-## Contact
-
-**Security Email**: security@flowsta.com  
-**PGP Key**: (Coming soon)  
-**Response Time**: 48 hours
-
 ---
 
-**Last Updated**: January 2026  
+**Last Updated**: December 2026  
 **Maintained by**: [Flowsta Security Team](https://flowsta.com)
